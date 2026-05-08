@@ -1,9 +1,6 @@
 """
 AI-Powered Wealth Strategy & Expense Engine
-Step 1 (Migrated): FastAPI + google-genai SDK (Structured Output)
-
-SDK change: google-generativeai  →  google-genai
-Key change: Prompt-based JSON  →  response_schema (constrained decoding)
+Step 2: Persistence layer added (SQLite via SQLAlchemy)
 
 Run:
     uvicorn main:app --reload
@@ -12,6 +9,8 @@ Test:
     curl -X POST "http://127.0.0.1:8000/api/parse-expense" \
          -H "Content-Type: application/json" \
          -d '{"text": "Paid 1200 for electricity bill via UPI"}'
+
+    curl "http://127.0.0.1:8000/api/expenses"
 """
 
 import json
@@ -21,17 +20,22 @@ from enum import Enum
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, status
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+# ── DB imports ───────────────────────────────────────────────────────────────
+from database import Base, SessionLocal, engine
+from models import ExpenseDB
+# ─────────────────────────────────────────────────────────────────────────────
 
 # ---------------------------------------------------------------------------
 # 1. BOOTSTRAP
 # ---------------------------------------------------------------------------
 
-# 1. Pehle ensure karo ki .env load ho chuki hai
 load_dotenv()
 
 logging.basicConfig(
@@ -40,7 +44,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# 2. Key ko variable mein securely nikalo
 my_key = os.getenv("GEMINI_API_KEY")
 
 if not my_key and not os.getenv("GOOGLE_API_KEY"):
@@ -49,10 +52,8 @@ if not my_key and not os.getenv("GOOGLE_API_KEY"):
         "Add one to your .env file."
     )
 
-# 3. Explicitly client ko key pakdao (No guessing game)
 client = genai.Client(api_key=my_key)
 
-# YAHAN CHANGE KIYA HAI: Model ko 2.5 pe set kar diya taaki quota error na aaye
 MODEL = "gemini-2.5-flash"
 
 # ---------------------------------------------------------------------------
@@ -78,10 +79,7 @@ class PaymentModeEnum(str, Enum):
 
 
 class ExpenseSchema(BaseModel):
-    """
-    The schema handed to Gemini's constrained decoder.
-    Rules: ALL fields are required (no defaults).
-    """
+    """Schema handed to Gemini's constrained decoder. All fields required."""
     amount: float
     currency: str
     category: CategoryEnum
@@ -90,16 +88,12 @@ class ExpenseSchema(BaseModel):
     description: str
 
 
-# --- 2b. Request / Response models for the FastAPI layer ---
-
 class ExpenseRequest(BaseModel):
     text: str = Field(..., min_length=3, max_length=1000)
 
 
 class ParsedExpense(BaseModel):
-    """
-    Application-layer model. This is what the API client receives.
-    """
+    """Application-layer model returned to the API client."""
     amount: float = Field(..., gt=0)
     currency: str = Field(default="INR")
     category: CategoryEnum
@@ -111,7 +105,35 @@ class ParsedExpense(BaseModel):
 class ExpenseResponse(BaseModel):
     success: bool
     raw_input: str
+    expense_id: int
     parsed: ParsedExpense
+
+
+class ExpenseOut(BaseModel):
+    """
+    Read schema for serializing ExpenseDB ORM objects into JSON responses.
+
+    Why a dedicated schema instead of reusing ParsedExpense?
+    - ParsedExpense is a *write* model: it validates incoming AI output and
+      uses Enum types (CategoryEnum, PaymentModeEnum) for strict constraints.
+    - ExpenseOut is a *read* model: it reflects exactly what is stored in the
+      DB (plain strings) and adds the `id` field that only exists post-persist.
+    Keeping them separate means the two concerns never bleed into each other.
+
+    from_attributes = True (Pydantic v2) tells the model to read field values
+    from ORM object attributes rather than expecting a plain dict — this is
+    what makes `ExpenseOut.model_validate(db_row)` work seamlessly.
+    """
+
+    id: int
+    amount: float
+    currency: str
+    category: str
+    payment_mode: str
+    transaction_type: str
+    description: str
+
+    model_config = {"from_attributes": True}
 
 
 # ---------------------------------------------------------------------------
@@ -181,28 +203,61 @@ def call_gemini(user_text: str) -> dict:
         )
 
 # ---------------------------------------------------------------------------
-# 5. FASTAPI APP & ENDPOINT
+# 5. FASTAPI APP
 # ---------------------------------------------------------------------------
 
 app = FastAPI(
     title="AI Wealth Strategy & Expense Engine",
-    description="Step 1 (Migrated) — Structured NLP extraction via google-genai",
-    version="0.2.0",
+    description="Step 2 — Persistence layer (SQLite + SQLAlchemy)",
+    version="0.3.0",
 )
 
+@app.on_event("startup")
+def create_tables() -> None:
+    logger.info("Running Base.metadata.create_all() — ensuring tables exist.")
+    Base.metadata.create_all(bind=engine)
+
+
+def get_db():
+    """
+    FastAPI dependency that yields a SQLAlchemy session per request.
+
+    The try/finally block guarantees the session is always closed, even if
+    an exception bubbles up through the endpoint — preventing connection leaks.
+    """
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. POST ENDPOINT — Parse & Persist
+# ---------------------------------------------------------------------------
 
 @app.post(
     "/api/parse-expense",
     response_model=ExpenseResponse,
     status_code=status.HTTP_200_OK,
-    summary="Parse a natural language expense description",
+    summary="Parse a natural language expense description and persist it",
     tags=["Expense Extraction"],
 )
-async def parse_expense(request: ExpenseRequest) -> ExpenseResponse:
-    # Step 1: Get validated dict from Gemini
+async def parse_expense(
+    request: ExpenseRequest,
+    db: Session = Depends(get_db),
+) -> ExpenseResponse:
+    """
+    Three-step flow:
+      1. Gemini parses text → raw dict (constrained decoding)
+      2. Pydantic validates dict → ParsedExpense (application rules)
+      3. ParsedExpense → ExpenseDB → committed to SQLite
+    """
+
+    # ── Step 1: Gemini → raw dict ────────────────────────────────────────────
     raw_data = call_gemini(request.text)
 
-    # Step 2: Pass through ParsedExpense for application validation
+    # ── Step 2: Pydantic validation ──────────────────────────────────────────
     try:
         parsed = ParsedExpense(**raw_data)
     except Exception as e:
@@ -212,13 +267,70 @@ async def parse_expense(request: ExpenseRequest) -> ExpenseResponse:
             detail=f"Structured output failed application validation: {str(e)}",
         )
 
+    # ── Step 3: Persist to database ──────────────────────────────────────────
+    db_expense = ExpenseDB(
+        amount=parsed.amount,
+        currency=parsed.currency,
+        category=parsed.category.value,
+        payment_mode=parsed.payment_mode.value,
+        transaction_type=parsed.transaction_type,
+        description=parsed.description,
+    )
+
+    try:
+        db.add(db_expense)
+        db.commit()
+        db.refresh(db_expense)
+        logger.info("Saved ExpenseDB id=%s to database", db_expense.id)
+    except Exception as e:
+        db.rollback()
+        logger.error("Database commit failed: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Database write failed: {str(e)}",
+        )
+
     return ExpenseResponse(
         success=True,
         raw_input=request.text,
+        expense_id=db_expense.id,
         parsed=parsed,
     )
 
 
+# ---------------------------------------------------------------------------
+# 7. GET ENDPOINT — Fetch All Expenses
+# ---------------------------------------------------------------------------
+
+@app.get(
+    "/api/expenses",
+    response_model=list[ExpenseOut],
+    status_code=status.HTTP_200_OK,
+    summary="Retrieve all saved expenses, newest first",
+    tags=["Expense Extraction"],
+)
+def get_expenses(db: Session = Depends(get_db)) -> list[ExpenseOut]:
+    """
+    Fetches every row from the 'expenses' table, ordered by id DESC so the
+    most recently saved expense is always at index 0 of the response array.
+
+    SQLAlchemy note: `.order_by(ExpenseDB.id.desc())` translates to
+    `ORDER BY expenses.id DESC` — no raw SQL needed anywhere.
+
+    Serialization note: Pydantic's `model_validate` with `from_attributes=True`
+    (set in ExpenseOut.model_config) reads directly from ORM object attributes,
+    so we never need to manually convert rows to dicts before returning them.
+    FastAPI then serializes the list of ExpenseOut objects to JSON automatically.
+    """
+    rows = db.query(ExpenseDB).order_by(ExpenseDB.id.desc()).all()
+    logger.info("GET /api/expenses — returning %d records", len(rows))
+    return [ExpenseOut.model_validate(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# 8. HEALTH CHECK
+# ---------------------------------------------------------------------------
+
 @app.get("/health", tags=["Meta"])
 async def health():
-    return {"status": "ok", "service": "AI Wealth Engine", "version": "0.2.0"}
+    return {"status": "ok", "service": "AI Wealth Engine", "version": "0.3.0"}
