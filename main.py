@@ -16,11 +16,14 @@ Test:
 import json
 import logging
 import os
+import re                                          # ← NEW: for markdown fence stripping
+from datetime import datetime
 from enum import Enum
 from typing import Literal
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
@@ -31,6 +34,7 @@ from sqlalchemy.orm import Session
 from database import Base, SessionLocal, engine
 from models import ExpenseDB
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 # ---------------------------------------------------------------------------
 # 1. BOOTSTRAP
@@ -56,36 +60,37 @@ client = genai.Client(api_key=my_key)
 
 MODEL = "gemini-2.5-flash"
 
+
 # ---------------------------------------------------------------------------
 # 2. PYDANTIC SCHEMAS
 # ---------------------------------------------------------------------------
 
 class CategoryEnum(str, Enum):
-    FOOD = "Food"
-    TRANSPORT = "Transport"
-    RENT = "Rent"
-    BILLS = "Bills"
-    SHOPPING = "Shopping"
+    FOOD       = "Food"
+    TRANSPORT  = "Transport"
+    RENT       = "Rent"
+    BILLS      = "Bills"
+    SHOPPING   = "Shopping"
     INVESTMENT = "Investment"
-    SALARY = "Salary"
-    OTHER = "Other"
+    SALARY     = "Salary"
+    OTHER      = "Other"
 
 
 class PaymentModeEnum(str, Enum):
-    CASH = "Cash"
-    UPI = "UPI"
-    CARD = "Card"
+    CASH          = "Cash"
+    UPI           = "UPI"
+    CARD          = "Card"
     BANK_TRANSFER = "Bank Transfer"
 
 
 class ExpenseSchema(BaseModel):
     """Schema handed to Gemini's constrained decoder. All fields required."""
-    amount: float
-    currency: str
-    category: CategoryEnum
-    payment_mode: PaymentModeEnum
+    amount:           float
+    currency:         str
+    category:         CategoryEnum
+    payment_mode:     PaymentModeEnum
     transaction_type: Literal["Debit", "Credit"]
-    description: str
+    description:      str
 
 
 class ExpenseRequest(BaseModel):
@@ -94,19 +99,19 @@ class ExpenseRequest(BaseModel):
 
 class ParsedExpense(BaseModel):
     """Application-layer model returned to the API client."""
-    amount: float = Field(..., gt=0)
-    currency: str = Field(default="INR")
-    category: CategoryEnum
-    payment_mode: PaymentModeEnum
+    amount:           float = Field(..., gt=0)
+    currency:         str   = Field(default="INR")
+    category:         CategoryEnum
+    payment_mode:     PaymentModeEnum
     transaction_type: Literal["Debit", "Credit"]
-    description: str = Field(..., min_length=3, max_length=200)
+    description:      str   = Field(..., min_length=3, max_length=200)
 
 
 class ExpenseResponse(BaseModel):
-    success: bool
-    raw_input: str
+    success:    bool
+    raw_input:  str
     expense_id: int
-    parsed: ParsedExpense
+    parsed:     ParsedExpense
 
 
 class ExpenseOut(BaseModel):
@@ -124,14 +129,14 @@ class ExpenseOut(BaseModel):
     from ORM object attributes rather than expecting a plain dict — this is
     what makes `ExpenseOut.model_validate(db_row)` work seamlessly.
     """
-
-    id: int
-    amount: float
-    currency: str
-    category: str
-    payment_mode: str
+    id:               int
+    amount:           float
+    currency:         str
+    category:         str
+    payment_mode:     str
     transaction_type: str
-    description: str
+    description:      str
+    created_at:       datetime
 
     model_config = {"from_attributes": True}
 
@@ -164,8 +169,9 @@ GENERATION_CONFIG = types.GenerateContentConfig(
     ),
 )
 
+
 # ---------------------------------------------------------------------------
-# 4. GEMINI CALL
+# 4. GEMINI CALL  ←  UPDATED: robust 3-step JSON extraction
 # ---------------------------------------------------------------------------
 
 def call_gemini(user_text: str) -> dict:
@@ -191,16 +197,41 @@ def call_gemini(user_text: str) -> dict:
         )
 
     raw_text = response.text
-    logger.info("Gemini response: %s", raw_text)
+    logger.info("Gemini raw response: %s", raw_text)
 
+    # ── Step 1: Direct parse — happy path (constrained decoding works) ────────
     try:
         return json.loads(raw_text)
-    except json.JSONDecodeError as e:
-        logger.error("Unexpected non-JSON from Gemini: %r | %s", raw_text, e)
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"AI returned malformed JSON (unexpected): {raw_text!r}",
-        )
+    except json.JSONDecodeError:
+        pass  # Fall through to cleanup logic
+
+    # ── Step 2: Strip markdown fences ```json ... ``` or ``` ... ``` ──────────
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw_text)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+        logger.info("Extracted JSON from markdown fence: %s", cleaned)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            pass  # Still broken — fall through
+
+    # ── Step 3: Last resort — grab first { ... } block anywhere in string ─────
+    brace_match = re.search(r"\{[\s\S]*\}", raw_text)
+    if brace_match:
+        cleaned = brace_match.group(0).strip()
+        logger.info("Extracted JSON via brace search: %s", cleaned)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            pass
+
+    # ── Step 4: All extraction attempts failed ────────────────────────────────
+    logger.error("All JSON extraction attempts failed. Raw: %r", raw_text)
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="Could not extract valid JSON from AI response. Please try rephrasing.",
+    )
+
 
 # ---------------------------------------------------------------------------
 # 5. FASTAPI APP
@@ -211,6 +242,15 @@ app = FastAPI(
     description="Step 2 — Persistence layer (SQLite + SQLAlchemy)",
     version="0.3.0",
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 @app.on_event("startup")
 def create_tables() -> None:
@@ -233,7 +273,7 @@ def get_db():
 
 
 # ---------------------------------------------------------------------------
-# 6. POST ENDPOINT — Parse & Persist
+# 6. POST ENDPOINT — Parse & Persist  ←  UPDATED: amount validation added
 # ---------------------------------------------------------------------------
 
 @app.post(
@@ -248,16 +288,28 @@ async def parse_expense(
     db: Session = Depends(get_db),
 ) -> ExpenseResponse:
     """
-    Three-step flow:
-      1. Gemini parses text → raw dict (constrained decoding)
-      2. Pydantic validates dict → ParsedExpense (application rules)
-      3. ParsedExpense → ExpenseDB → committed to SQLite
+    Four-step flow:
+      1. Gemini parses text → raw dict (with robust JSON extraction)
+      2. Amount sanity check → reject zero/missing amounts early
+      3. Pydantic validates dict → ParsedExpense (application rules)
+      4. ParsedExpense → ExpenseDB → committed to SQLite
     """
 
-    # ── Step 1: Gemini → raw dict ────────────────────────────────────────────
+    # ── Step 1: Gemini → raw dict (robust extraction) ────────────────────────
     raw_data = call_gemini(request.text)
 
-    # ── Step 2: Pydantic validation ──────────────────────────────────────────
+    # ── Step 2: Amount sanity check BEFORE Pydantic ───────────────────────────
+    # Gemini returns amount=0 or omits it when input has no number.
+    # Catch this with a clean 400 — never write garbage to the DB.
+    raw_amount = raw_data.get("amount")
+    if not raw_amount or float(raw_amount) == 0:
+        logger.warning("Rejected zero/missing amount | raw_data: %s", raw_data)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a valid amount (e.g., 'paid ₹500 for groceries').",
+        )
+
+    # ── Step 3: Pydantic validation ───────────────────────────────────────────
     try:
         parsed = ParsedExpense(**raw_data)
     except Exception as e:
@@ -267,7 +319,7 @@ async def parse_expense(
             detail=f"Structured output failed application validation: {str(e)}",
         )
 
-    # ── Step 3: Persist to database ──────────────────────────────────────────
+    # ── Step 4: Persist to database ───────────────────────────────────────────
     db_expense = ExpenseDB(
         amount=parsed.amount,
         currency=parsed.currency,

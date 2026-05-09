@@ -1,4 +1,13 @@
+finance.db
+
+# Backend & Python
 venv/
 __pycache__/
+*.pyc
 .env
-finance.db
+*.db
+
+# Frontend (Just in case Next.js miss kar de)
+frontend/node_modules/
+frontend/.next/
+frontend/.env*.local
